@@ -1,0 +1,630 @@
+import json
+import os
+import sqlite3
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+
+PLAYSTYLES = {
+    "Stream": "stream",
+    "Rolls": "stream",
+    "Trills": "stream",
+    "Minitrills": "stream",
+
+    "Chordstream": "chordstream",
+    "Handstream": "chordstream",
+    "Split Trill": "chordstream",
+    "Jumptrill": "chordstream",
+    "Triple Jumpstream": "chordstream",
+    "Double Jumpstream": "chordstream",
+    "Jumpstream": "chordstream",
+    "Brackets": "chordstream",
+    "Double Stream": "chordstream",
+    "Dense Chordstream": "chordstream",
+    "Light Chordstream": "chordstream",
+    "Chord Rolls": "chordstream",
+
+    "Jacks": "jack",
+    "Longjacks": "jack",
+    "Quadstream": "jack",
+    "Gluts": "jack",
+    "Chordjacks": "jack",
+    "Minijacks": "jack",
+}
+
+DEFAULT_INTERLUDE_ROOT = r"C:\Users\radia\Downloads\Interlude-win64"
+
+
+def detect_playstyle(pattern_json):
+    """Read Interlude pattern JSON and return the playstyle."""
+    try:
+        data = json.loads(pattern_json)
+        clusters = data.get("Clusters", [])
+        if not clusters:
+            return None
+
+        best = max(clusters, key=lambda x: x.get("Rating", 0))
+        category = best.get("Pattern")
+
+        if category in PLAYSTYLES:
+            return PLAYSTYLES[category]
+
+        return None
+    except Exception:
+        return None
+
+
+def parse_pack(pack_text):
+    try:
+        packs = json.loads(pack_text)
+        if isinstance(packs, list) and packs:
+            return str(packs[0])
+        return str(packs)
+    except Exception:
+        return "Unknown"
+
+
+def resolve_db_path(interlude_root):
+    raw_root = str(interlude_root or "").strip()
+    if not raw_root:
+        return None
+
+    path = Path(raw_root).expanduser()
+    candidates = []
+
+    if path.is_file() and path.name == "charts.db":
+        return path
+
+    if path.is_dir():
+        candidates.extend(
+            [
+                path / "songs" / "charts.db",
+                path / "charts.db",
+                path / "Interlude" / "songs" / "charts.db",
+            ]
+        )
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+
+    return None
+
+
+def detect_interlude_root():
+    search_roots = [
+        Path(DEFAULT_INTERLUDE_ROOT),
+        Path.home() / "Downloads" / "Interlude-win64",
+        Path.home() / "Desktop" / "Interlude-win64",
+        Path.home() / "Downloads",
+        Path.home() / "Desktop",
+        Path("C:/Program Files"),
+        Path("C:/Program Files (x86)"),
+    ]
+
+    for root in search_roots:
+        db_path = resolve_db_path(root)
+        if db_path:
+            return str(root)
+
+    for base in [Path.home() / "Downloads", Path.home() / "Desktop", Path("C:/Users"), Path("C:/Program Files"), Path("C:/Program Files (x86)")]:
+        if not base.exists():
+            continue
+
+        try:
+            for candidate in base.rglob("charts.db"):
+                if candidate.parent.name == "songs" or candidate.parent.name.lower() == "interlude":
+                    return str(candidate.parent.parent)
+        except Exception:
+            continue
+
+    return None
+
+
+def load_pack_preview(db_path, limit=10):
+    if not db_path or not os.path.exists(db_path):
+        raise FileNotFoundError("charts.db could not be found")
+
+    con = sqlite3.connect(db_path)
+    cur = con.cursor()
+    cur.execute("SELECT Packs FROM charts")
+    rows = cur.fetchall()
+    con.close()
+
+    packs = {}
+    for (pack_text,) in rows:
+        pack_name = parse_pack(pack_text)
+        packs[pack_name] = packs.get(pack_name, 0) + 1
+
+    ordered = sorted(packs.items(), key=lambda item: (-item[1], item[0]))
+    return [{"name": name, "count": count} for name, count in ordered[:limit]]
+
+
+def query_songs(db_path, query="", limit=200, pack_filter=None):
+    if not db_path or not os.path.exists(db_path):
+        raise FileNotFoundError("charts.db could not be found")
+
+    condition = []
+    params = []
+
+    if query:
+        pattern = f"%{query}%"
+        condition.append(
+            "(lower(Title) LIKE lower(?) OR lower(Artist) LIKE lower(?) OR lower(Tags) LIKE lower(?) OR lower(Packs) LIKE lower(?))"
+        )
+        params.extend([pattern, pattern, pattern, pattern])
+
+    if pack_filter and pack_filter != "All packs":
+        condition.append("lower(Packs) LIKE lower(?)")
+        params.append(f'%"{pack_filter}"%')
+
+    where_clause = f"WHERE {' AND '.join(condition)}" if condition else ""
+
+    con = sqlite3.connect(db_path)
+    cur = con.cursor()
+    cur.execute(
+        f"""
+        SELECT Id, Title, Artist, Tags, Packs
+        FROM charts
+        {where_clause}
+        LIMIT ?
+        """,
+        params + [limit],
+    )
+    rows = cur.fetchall()
+    con.close()
+
+    songs = []
+    for chart_id, title, artist, tags, packs in rows:
+        try:
+            parsed_tags = json.loads(tags)
+        except Exception:
+            parsed_tags = []
+
+        songs.append(
+            {
+                "id": chart_id,
+                "name": title,
+                "artist": artist,
+                "tags": parsed_tags,
+                "pack": parse_pack(packs),
+            }
+        )
+
+    return songs
+
+
+def load_songs_full(db_path, selected_ids=None):
+    if not db_path or not os.path.exists(db_path):
+        raise FileNotFoundError("charts.db could not be found")
+
+    con = sqlite3.connect(db_path)
+    cur = con.cursor()
+
+    if selected_ids:
+        placeholders = ", ".join("?" for _ in selected_ids)
+        cur.execute(
+            f"""
+            SELECT
+                Id,
+                Title,
+                DifficultyName,
+                Artist,
+                Creator,
+                Keys,
+                Length,
+                BPM,
+                Tags,
+                Packs,
+                Patterns
+            FROM charts
+            WHERE Id IN ({placeholders})
+            """,
+            list(selected_ids),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT
+                Id,
+                Title,
+                DifficultyName,
+                Artist,
+                Creator,
+                Keys,
+                Length,
+                BPM,
+                Tags,
+                Packs,
+                Patterns
+            FROM charts
+            """
+        )
+
+    rows = cur.fetchall()
+    con.close()
+
+    songs = []
+    skipped = 0
+
+    for row in rows:
+        (
+            chart_id,
+            title,
+            difficulty,
+            artist,
+            creator,
+            keys,
+            length,
+            bpm,
+            tags,
+            packs,
+            patterns,
+        ) = row
+
+        playstyle = detect_playstyle(patterns)
+        if playstyle is None:
+            skipped += 1
+            continue
+
+        try:
+            parsed_tags = json.loads(tags)
+        except Exception:
+            parsed_tags = []
+
+        songs.append(
+            {
+                "id": chart_id,
+                "name": title,
+                "difficulty": difficulty,
+                "playstyle": playstyle,
+                "bpm": bpm,
+                "time": round(length / 1000, 2),
+                "artist": artist,
+                "mapper": creator,
+                "keys": keys,
+                "tags": parsed_tags,
+                "pack": parse_pack(packs),
+            }
+        )
+
+    return songs, skipped
+
+
+class InterludeImportApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Interlude Import Selector")
+        self.root.geometry("1100x760")
+        self.root.minsize(900, 600)
+
+        self.songs = []
+        self.selected_ids = set()
+        self.pack_names = []
+        self.pack_rows = []
+        self.search_query = tk.StringVar()
+        self.pack_filter = tk.StringVar(value="All packs")
+        self.path_value = tk.StringVar(value=DEFAULT_INTERLUDE_ROOT)
+        self.status_text = tk.StringVar(value="Looking for the Interlude folder...")
+        self.loading = False
+        self.search_loading = False
+        self.db_path = None
+
+        self.build_ui()
+        self.detect_and_load()
+
+    def build_ui(self):
+        main = ttk.Frame(self.root, padding=16)
+        main.pack(fill="both", expand=True)
+
+        top = ttk.Frame(main)
+        top.pack(fill="x", pady=(0, 12))
+
+        ttk.Label(top, text="Interlude folder:").pack(anchor="w")
+        path_frame = ttk.Frame(top)
+        path_frame.pack(fill="x", pady=(6, 0))
+
+        ttk.Entry(path_frame, textvariable=self.path_value, width=80).pack(side="left", fill="x", expand=True)
+        ttk.Button(path_frame, text="Browse", command=self.browse_folder).pack(side="left", padx=(8, 0))
+        ttk.Button(path_frame, text="Load database", command=self.load_database).pack(side="left", padx=(8, 0))
+
+        toolbar = ttk.Frame(main)
+        toolbar.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(toolbar, text="Search:").pack(side="left")
+        ttk.Entry(toolbar, textvariable=self.search_query, width=40).pack(side="left", padx=(8, 12))
+
+        ttk.Label(toolbar, text="Pack:").pack(side="left")
+        self.pack_menu = ttk.Combobox(toolbar, textvariable=self.pack_filter, state="readonly", width=28)
+        self.pack_menu.pack(side="left", padx=(8, 12))
+        self.pack_menu.bind("<<ComboboxSelected>>", lambda _event: self.on_pack_selected())
+
+        actions = ttk.Frame(main)
+        actions.pack(fill="x", pady=(0, 8))
+        ttk.Button(actions, text="Select visible", command=self.select_visible).pack(side="left")
+        ttk.Button(actions, text="Clear selection", command=self.clear_selection).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Export selected", command=self.export_selected).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Export all", command=self.export_all).pack(side="left", padx=(8, 0))
+
+        ttk.Label(main, textvariable=self.status_text, foreground="#2b5d9a").pack(anchor="w", pady=(0, 8))
+
+        list_frame = ttk.LabelFrame(main, text="Songs")
+        list_frame.pack(fill="both", expand=True)
+
+        self.canvas = tk.Canvas(list_frame, borderwidth=0, highlightthickness=0)
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.canvas.yview)
+        self.scrollbar.pack(side="right", fill="y")
+
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.list_container = ttk.Frame(self.canvas)
+        self.canvas.create_window((0, 0), window=self.list_container, anchor="nw")
+        self.list_container.bind("<Configure>", lambda event: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+
+        self.search_query.trace_add("write", lambda *_: self.start_query(self.search_query.get().strip()))
+
+    def browse_folder(self):
+        folder = filedialog.askdirectory(initialdir=self.path_value.get() or DEFAULT_INTERLUDE_ROOT, title="Select the Interlude game folder")
+        if folder:
+            self.path_value.set(folder)
+            self.load_database()
+
+    def detect_and_load(self):
+        detected_root = detect_interlude_root()
+        if detected_root:
+            self.path_value.set(detected_root)
+
+        self.load_database()
+
+    def load_database(self):
+        if self.loading:
+            return
+
+        db_path = resolve_db_path(self.path_value.get())
+        if not db_path:
+            detected_root = detect_interlude_root()
+            if detected_root:
+                self.path_value.set(detected_root)
+                db_path = resolve_db_path(detected_root)
+
+        if not db_path:
+            messagebox.showerror("Database not found", "The selected folder does not contain songs/charts.db")
+            self.status_text.set("No charts.db was found in the selected folder.")
+            return
+
+        self.db_path = db_path
+        self.loading = True
+        self.status_text.set("Loading songs and pack data...")
+        self.root.config(cursor="wait")
+
+        thread = threading.Thread(target=self._load_initial_worker, args=(db_path,), daemon=True)
+        thread.start()
+
+    def _load_initial_worker(self, db_path):
+        try:
+            packs = load_pack_preview(db_path, limit=200)
+            songs = query_songs(db_path, query="", limit=200)
+        except Exception as exc:
+            self.root.after(0, lambda: self._load_failed(str(exc)))
+            return
+
+        self.root.after(0, lambda: self._load_data_finished(packs, songs, db_path))
+
+    def _load_failed(self, message):
+        self.loading = False
+        self.root.config(cursor="")
+        messagebox.showerror("Could not load database", message)
+        self.status_text.set(f"Failed to load database: {message}")
+
+    def _load_data_finished(self, packs, songs, db_path):
+        self.loading = False
+        self.root.config(cursor="")
+        self.pack_rows = packs
+        self.pack_names = [item["name"] for item in packs if item.get("name")]
+        self.pack_names.insert(0, "All packs")
+        self.pack_menu.config(values=self.pack_names)
+        self.pack_filter.set("All packs")
+        self.songs = songs
+        self.render_song_list()
+        self.status_text.set(f"Loaded {len(songs)} songs from {db_path}.")
+
+    def matches_query(self, song):
+        pack = self.pack_filter.get()
+        if pack != "All packs" and song.get("pack") != pack:
+            return False
+
+        query = self.search_query.get().strip().lower()
+        if not query:
+            return True
+
+        tags = " ".join(song.get("tags", [])).lower()
+        text = " ".join(
+            [
+                str(song.get("name", "")),
+                str(song.get("artist", "")),
+                str(song.get("pack", "")),
+                tags,
+            ]
+        ).lower()
+        return query in text
+
+    def on_pack_selected(self):
+        self.start_query(self.search_query.get().strip())
+
+    def start_query(self, query):
+        if self.search_loading or not self.db_path:
+            return
+
+        self.search_loading = True
+        self.status_text.set("Searching songs...")
+        self.root.config(cursor="wait")
+        thread = threading.Thread(target=self._query_worker, args=(query,), daemon=True)
+        thread.start()
+
+    def _query_worker(self, query):
+        try:
+            songs = query_songs(self.db_path, query=query, limit=200, pack_filter=self.pack_filter.get())
+        except Exception as exc:
+            self.root.after(0, lambda: self._load_failed(str(exc)))
+            return
+
+        self.root.after(0, lambda: self._query_finished(songs, query))
+
+    def _query_finished(self, songs, query):
+        self.search_loading = False
+        self.root.config(cursor="")
+        self.songs = songs
+        self.render_song_list()
+        if query or self.pack_filter.get() != "All packs":
+            self.status_text.set(f"Found {len(songs)} songs.")
+        else:
+            self.status_text.set(f"Showing {len(songs)} songs.")
+
+    def filtered_songs(self):
+        pack = self.pack_filter.get()
+        query = self.search_query.get().strip().lower()
+        visible = []
+
+        for song in self.songs:
+            if pack != "All packs" and song.get("pack") != pack:
+                continue
+
+            if query:
+                tags = " ".join(song.get("tags", [])).lower()
+                text = " ".join(
+                    [
+                        str(song.get("name", "")),
+                        str(song.get("artist", "")),
+                        str(song.get("pack", "")),
+                        tags,
+                    ]
+                ).lower()
+                if query not in text:
+                    continue
+
+            visible.append(song)
+
+        return visible
+
+    def render_song_list(self):
+        for widget in self.list_container.winfo_children():
+            widget.destroy()
+
+        query = self.search_query.get().strip()
+        pack = self.pack_filter.get()
+
+        if not self.songs:
+            ttk.Label(self.list_container, text="Loading songs...").pack(anchor="w", padx=12, pady=12)
+            return
+
+        visible_songs = self.filtered_songs()
+        if not visible_songs:
+            ttk.Label(self.list_container, text="No matching songs found.").pack(anchor="w", padx=12, pady=12)
+            return
+
+        for song in visible_songs:
+            row = ttk.Frame(self.list_container, padding=(10, 8))
+            row.pack(fill="x", anchor="w")
+
+            song_id = str(song.get("id", f"{song.get('name')}-{song.get('pack')}"))
+            var = tk.BooleanVar(value=song_id in self.selected_ids)
+            cb = ttk.Checkbutton(row, variable=var, command=lambda current_song=song, current_var=var: self.toggle_selection(current_song, current_var.get()))
+            cb.pack(side="left")
+
+            text = f"{song.get('name', 'Untitled')} • {song.get('artist', 'Unknown')} • {song.get('pack', 'Unknown pack')}"
+            ttk.Label(row, text=text, font=("Segoe UI", 10, "bold")).pack(side="left", padx=(8, 12))
+
+            if song.get("tags"):
+                tags_text = " • ".join(song.get("tags", []))
+                ttk.Label(row, text=tags_text, foreground="#2b5d9a").pack(side="left", padx=(12, 0))
+
+        self.list_container.update_idletasks()
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def toggle_selection(self, song, checked):
+        song_id = str(song.get("id", f"{song.get('name')}-{song.get('pack')}"))
+        if checked:
+            self.selected_ids.add(song_id)
+        else:
+            self.selected_ids.discard(song_id)
+        self.render_song_list()
+
+    def select_visible(self):
+        filtered = self.filtered_songs()
+        for song in filtered:
+            self.selected_ids.add(str(song.get("id", f"{song.get('name')}-{song.get('pack')}")))
+        self.render_song_list()
+        self.status_text.set(f"Selected {len(filtered)} visible songs.")
+
+    def clear_selection(self):
+        self.selected_ids.clear()
+        self.render_song_list()
+        self.status_text.set("Selection cleared.")
+
+    def export_selected(self):
+        selected_songs = [song for song in self.songs if str(song.get("id", f"{song.get('name')}-{song.get('pack')}")) in self.selected_ids]
+        if not selected_songs:
+            messagebox.showinfo("Nothing selected", "Select at least one song first.")
+            return
+
+        output_dir = filedialog.askdirectory(
+            initialdir=self.path_value.get() or DEFAULT_INTERLUDE_ROOT,
+            title="Select folder to export imports to",
+        )
+        if not output_dir:
+            return
+
+        db_path = resolve_db_path(self.path_value.get())
+        if not db_path:
+            messagebox.showerror("Database not found", "The selected folder does not contain songs/charts.db")
+            return
+
+        full_songs, _ = load_songs_full(db_path, selected_ids=[song.get("id") for song in selected_songs if song.get("id") is not None])
+        output_path = self.write_export(full_songs, output_dir, "selected_import.json")
+        self.status_text.set(f"Exported {len(full_songs)} songs to {output_path}")
+
+    def export_all(self):
+        query = self.search_query.get().strip()
+        db_path = resolve_db_path(self.path_value.get())
+        if not db_path:
+            messagebox.showerror("Database not found", "The selected folder does not contain songs/charts.db")
+            return
+
+        ids = [song.get("id") for song in query_songs(db_path, query=query, limit=1000000, pack_filter=self.pack_filter.get()) if song.get("id") is not None]
+        if not ids:
+            messagebox.showinfo("Nothing to export", "No matching songs are available to export.")
+            return
+
+        output_dir = filedialog.askdirectory(
+            initialdir=self.path_value.get() or DEFAULT_INTERLUDE_ROOT,
+            title="Select folder to export imports to",
+        )
+        if not output_dir:
+            return
+
+        full_songs, _ = load_songs_full(db_path, selected_ids=ids)
+        output_path = self.write_export(full_songs, output_dir, "all_imports.json")
+        self.status_text.set(f"Exported {len(full_songs)} songs to {output_path}")
+
+    def write_export(self, songs, output_dir, filename):
+        output_path = Path(output_dir).expanduser() / filename
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with open(output_path, "w", encoding="utf-8") as handle:
+            json.dump(songs, handle, indent=2, ensure_ascii=False)
+
+        return output_path
+
+
+def main():
+    root = tk.Tk()
+    app = InterludeImportApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
+
